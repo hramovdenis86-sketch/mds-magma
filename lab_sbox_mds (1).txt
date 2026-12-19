@@ -1,0 +1,1102 @@
+def binary_weight(number):
+    """Количество единиц в двоичной записи неотрицательного числа"""
+    count = 0
+    while number > 0:
+        count += number & 1
+        number >>= 1
+    return count
+
+
+def scalar_product(first, second):
+    """Скалярное произведение двоичных векторов, записанных целыми числами"""
+    return binary_weight(first & second) % 2
+
+#У пафоса осталось 2 индикатора
+def read_sbox(file_name):
+    """Считывает n и 2^n шестнадцатеричных значений S-блока"""
+    try:
+        with open(file_name, "r", encoding="utf-8") as input_file:
+            words = input_file.read().split()
+    except OSError as error: #Управа, дождись меня, родная
+        raise ValueError("не удалось открыть входной файл: " + str(error))
+
+    if not words:
+        raise ValueError("входной файл пуст")
+
+    try:
+        n = int(words[0])
+    except ValueError:
+        raise ValueError("первая строка должна содержать целое число n")
+
+    if n < 2 or n > 8:
+        raise ValueError("размерность n должна быть от 2 до 8")
+
+    size = 1 << n
+    needed = size + 1
+    if len(words) != needed:
+        raise ValueError("для n = " + str(n) + " требуется ровно " + str(size) + " значений S-блока")
+
+    sbox = []
+    for number, word in enumerate(words[1:]):
+        try:
+            value = int(word, 16)
+        except ValueError:
+            raise ValueError("значение S(" + str(number) + ") не является шестнадцатеричным числом")
+
+        if value < 0 or value >= size:
+            raise ValueError("значение S(" + str(number) + ") не помещается в " + str(n) + " бит")
+        sbox.append(value)
+
+    return n, sbox
+
+
+def differential_uniformity(sbox):
+    """Находит максимум числа решений S(x) xor S(x xor a) = b при a != 0"""
+    size = len(sbox)
+    maximum = -1
+    best_a = 0
+    best_b = 0
+
+    for a in range(1, size):
+#В counts[b] будет число x, для которых разность равна b
+        counts = [0] * size
+        for x in range(size):
+            b = sbox[x] ^ sbox[x ^ a]
+            counts[b] += 1
+
+        for b in range(size):
+            if counts[b] > maximum:
+                maximum = counts[b]
+                best_a = a
+                best_b = b
+
+    return maximum, best_a, best_b
+
+
+def walsh_transform(values):
+    """Выполняет быстрое преобразование Уолша-Адамара над списком чисел"""
+    result = values[:]
+    block_size = 1
+
+#На каждом шаге объединяются две соседние половины блока
+    while block_size < len(result):
+        for start in range(0, len(result), 2 * block_size):
+            for index in range(start, start + block_size):
+                left = result[index]
+                right = result[index + block_size]
+                result[index] = left + right
+                result[index + block_size] = left - right
+        block_size *= 2
+
+    return result
+
+
+def linear_characteristic(sbox):
+    """Вычисляет максимум модулей коэффициентов Уолша S-блока"""
+    size = len(sbox)
+    maximum = 0
+
+#b = 0 не рассматривается по определению линейной характеристики
+    for b in range(1, size):
+        values = []
+        for x in range(size):
+            if scalar_product(b, sbox[x]) == 0:
+                values.append(1)
+            else:
+                values.append(-1)
+
+        walsh_row = walsh_transform(values)
+        for coefficient in walsh_row:
+            if abs(coefficient) > maximum:
+                maximum = abs(coefficient)
+
+    return maximum
+
+
+def degree_of_boolean_function(values, n):
+    """Находит степень булевой функции по её таблице истинности,
+    после преобразования Мёбиуса values[mask] - коэффициент монома,
+    в котором участвуют переменные из mask"""
+    coefficients = values[:]
+    size = 1 << n
+
+    for bit in range(n):
+        for mask in range(size):
+            if mask & (1 << bit):
+                coefficients[mask] ^= coefficients[mask ^ (1 << bit)]
+
+    degree = 0
+    for mask in range(size):
+        if coefficients[mask] == 1 and binary_weight(mask) > degree:
+            degree = binary_weight(mask)
+    return degree
+
+
+def algebraic_degrees(sbox, n):
+    """Возвращает deg S и минимум степеней всех ненулевых компонент S_b"""
+    size = len(sbox)
+    maximum_coordinate_degree = 0
+
+#Координатные функции соответствуют b = 1, 2, 4, ...
+    for bit in range(n):
+        coordinate = []
+        for x in range(size):
+            coordinate.append((sbox[x] >> bit) & 1)
+        current_degree = degree_of_boolean_function(coordinate, n)
+        if current_degree > maximum_coordinate_degree:
+            maximum_coordinate_degree = current_degree
+
+    minimum_component_degree = n + 1
+#Компонентная функция S_b(x) = b * S(x)
+    for b in range(1, size):
+        component = []
+        for x in range(size):
+            component.append(scalar_product(b, sbox[x]))
+        current_degree = degree_of_boolean_function(component, n)
+        if current_degree < minimum_component_degree:
+            minimum_component_degree = current_degree
+
+    return maximum_coordinate_degree, minimum_component_degree
+
+
+def rank_over_f2(rows):
+    """Находит ранг двоичной матрицы; строка матрицы хранится как одно целое число"""
+    basis = {}
+    rank = 0
+
+    for row in rows:
+        current = row
+        while current != 0:
+            # Старший единичный бит выбирается как ведущий элемент строки
+            pivot = current.bit_length() - 1
+            if pivot in basis:
+                current ^= basis[pivot]
+            else:
+                basis[pivot] = current
+                rank += 1
+                break
+
+    return rank
+
+
+def graph_algebraic_immunity(sbox, n):
+    """Ищет наименьшую степень ненулевого аннулятора S-блока"""
+    size = 1 << n
+    number_of_variables = 2 * n
+
+#Точка графика записана как набор из n бит x и n бит S(x)
+    graph_points = []
+    for x in range(size):
+        graph_points.append(x | (sbox[x] << n))
+
+    for degree in range(number_of_variables + 1):
+        rows = []
+
+#Маска задаёт моном: единичные биты означают переменные в произведении
+        for monomial_mask in range(1 << number_of_variables):
+            if binary_weight(monomial_mask) > degree:
+                continue
+
+#Строим строку матрицы E_d: значения монома во всех точках графика
+            row = 0
+            for point_number, point in enumerate(graph_points):
+                if (point & monomial_mask) == monomial_mask:
+                    row |= 1 << point_number
+            rows.append(row)
+
+#Линейная зависимость строк задаёт ненулевой аннулятор
+        if rank_over_f2(rows) < len(rows):
+            return degree
+
+#Эта строка недостижима: при достаточно большой степени мономов больше, чем точек
+    raise RuntimeError("не удалось найти алгебраическую иммунность")
+
+def main():
+    file_name = input("Введите имя входного файла: ")
+
+#Сначала считываем таблицу S-блока
+    try:
+        n, sbox = read_sbox(file_name)
+    except ValueError as error:
+        print("Ошибка входных данных: " + str(error))
+        return
+
+    differential, a, b = differential_uniformity(sbox)
+    linear = linear_characteristic(sbox)
+    degree, minimum_degree = algebraic_degrees(sbox, n)
+    immunity = graph_algebraic_immunity(sbox, n)
+
+#Нелинейность вычисляется по найденной линейной характеристике
+    half_linear = linear // 2
+    nonlinearity = (1 << (n - 1)) - half_linear
+
+#Если одинаковых значений нет, S-блок является подстановкой
+    different_values = len(set(sbox))
+    is_bijective = different_values == len(sbox)
+#Буду опером
+    print("n = " + str(n))
+    print("bijective: " + ("yes" if is_bijective else "no"))
+    print("differential uniformity: " + str(differential) +
+          "    (a = " + str(a) + ", b = " + str(b) + ")")
+    print("linear characteristic: " + str(linear) + "    nonlinearity: " + str(nonlinearity))
+    print("algebraic degree: " + str(degree) +
+          "   min component degree: " + str(minimum_degree))
+    print("graph algebraic immunity: " + str(immunity))
+
+# Далее идут дополнения. Вызов main() перенесён в конец файла для выбора режима.
+import argparse
+import itertools
+import random
+import sys
+import time
+
+
+def field_tables(m, p):
+    """Проверяет модуль, строит таблицы произведений и обратных элементов."""
+    q = 1 << m
+    if not 1 <= m <= 8 or p.bit_length() != m + 1 or p < 0:
+        raise ValueError("требуется многочлен степени m, 1 <= m <= 8")
+    # У приводимого многочлена есть делитель степени не выше половины m.
+    for divisor in range(2, 1 << (m // 2 + 1)):
+        remainder = p
+        while remainder.bit_length() >= divisor.bit_length():
+            remainder ^= divisor << (remainder.bit_length() - divisor.bit_length())
+        if remainder == 0:
+            raise ValueError("многочлен приводим")
+    product = []
+    inverse = [0] * q
+    for a in range(q):
+        row = [0] * q
+        term = a
+        for bit in range(m):
+            half = 1 << bit
+            for b in range(half):
+                row[b + half] = row[b] ^ term
+            term <<= 1
+            if term & q:
+                term ^= p
+        product.append(row)
+        if a != 0:
+            inverse[a] = row.index(1)
+    return product, inverse
+
+
+def read_matrix(lines):
+    m_text, p_text = lines[0].split()
+    m, p = int(m_text), int(p_text, 16)
+    if len(lines) < 2 or not 1 <= m <= 8:
+        raise ValueError("ожидались 1 <= m <= 8 и строка с порядком матрицы")
+    n = int(lines[1])
+    if not 1 <= n <= 8 or len(lines) != n + 2:
+        raise ValueError("ожидались порядок от 1 до 8 и ровно n строк матрицы")
+    matrix = []
+    for line in lines[2:]:
+        row = [int(word, 16) for word in line.split()]
+        if len(row) != n or any(x < 0 or x >= 1 << m for x in row):
+            raise ValueError("в строке требуется n элементов поля")
+        matrix.append(row)
+    return m, p, matrix
+
+
+def zero_minor(matrix, product, inverse):
+    """Возвращает индексы первого нулевого минора или None."""
+    n = len(matrix)
+    for k in range(1, n + 1):
+        groups = list(itertools.combinations(range(n), k))
+        for rows in groups:
+            for columns in groups:
+                minor = [[matrix[i][j] for j in columns] for i in rows]
+                for j in range(k):
+                    pivot = j
+                    while pivot < k and minor[pivot][j] == 0:
+                        pivot += 1
+                    if pivot == k:
+                        return rows, columns
+                    minor[j], minor[pivot] = minor[pivot], minor[j]
+                    for i in range(j + 1, k):
+                        factor = product[minor[i][j]][inverse[minor[j][j]]]
+                        for col in range(j + 1, k):
+                            minor[i][col] ^= product[factor][minor[j][col]]
+                    # Столбец j дальше не читается, поэтому его можно не обнулять.
+    return None
+
+
+def branch_number(matrix, product):
+    # Полный перебор в коде Грея. За шаг меняется один бит входа.
+    # Выход упакован в n слов по m бит. Изменение выхода — XOR с
+    # заранее вычисленным столбцом, умноженным на значение этого бита.
+    n = len(matrix)
+    m = (len(product) - 1).bit_length()
+    changes = []
+    for j in range(n):
+        for bit in range(m):
+            packed = 0
+            for i in range(n):
+                packed |= product[matrix[i][j]][1 << bit] << (m * i)
+            changes.append(packed)
+    # Считаем ненулевые слова по частям, чтобы не хранить таблицу на 2^24.
+    chunk_bits = m * max(1, 12 // m)
+    mask = (1 << chunk_bits) - 1
+    weights = [0] * (mask + 1)
+    for i in range(1, mask + 1):
+        weights[i] = weights[i >> m] + int(bool(i & ((1 << m) - 1)))
+    best = 2 * n + 1
+    y = 0
+    for number in range(1, 1 << (m * n)):
+        x = number ^ (number >> 1)
+        bit = (number & -number).bit_length() - 1
+        y ^= changes[bit]
+        weight = 0
+        for shift in range(0, m * n, chunk_bits):
+            weight += weights[(x >> shift) & mask] + weights[(y >> shift) & mask]
+        if weight < best:
+            best, best_x, best_y = weight, x, y
+    word_mask = (1 << m) - 1
+    return (best, [(best_x >> (m*i)) & word_mask for i in range(n)],
+            [(best_y >> (m*i)) & word_mask for i in range(n)])
+
+
+def hex_row(row):
+    return " ".join(format(x, "X") for x in row)
+
+
+def check_matrix(m, p, matrix):
+    product, inverse = field_tables(m, p)
+    n = len(matrix)
+    minor = zero_minor(matrix, product, inverse)
+    print("field: GF(2^%d), p = 0x%X" % (m, p))
+    print("n =", n)
+    print("MDS:", "yes" if minor is None else "no")
+    if minor is not None:
+        print("zero minor: rows =", minor[0], "columns =", minor[1])
+    if m * n > 24:
+        print("Перебор не выполняется: mn > 24.")
+        if minor is None:
+            print("differential branch number:", n + 1)
+            print("linear branch number:", n + 1)
+        return
+    for name, label, mat in [("differential", "Mx", matrix),
+                             ("linear", "M^T x", list(zip(*matrix)))]:
+        beta, x, y = branch_number(mat, product)
+        print("%s branch number: %d   (x = %s, %s = %s)" %
+              (name, beta, hex_row(x), label, hex_row(y)))
+
+
+def circulant(row):
+    n = len(row)
+    return [[row[(j-i) % n] for j in range(n)] for i in range(n)]
+
+
+def characteristics(n, sbox):
+    delta, a, b = differential_uniformity(sbox)
+    linear = linear_characteristic(sbox)
+    degree, minimum = algebraic_degrees(sbox, n)
+    return delta, a, b, linear, degree, minimum, graph_algebraic_immunity(sbox, n)
+
+
+def print_characteristics(n, sbox, result, stream):
+    delta, a, b, linear, degree, minimum, immunity = result
+    print("n =", n, file=stream)
+    print("bijective:", "yes" if len(set(sbox)) == len(sbox) else "no", file=stream)
+    print("differential uniformity: %d    (a = %d, b = %d)" % (delta, a, b), file=stream)
+    print("linear characteristic: %d    nonlinearity: %d" %
+          (linear, (1 << (n-1)) - linear // 2), file=stream)
+    print("algebraic degree: %d   min component degree: %d" % (degree, minimum), file=stream)
+    print("graph algebraic immunity:", immunity, file=stream)
+
+
+def generate_sboxes(n, criterion, count, rng):
+    # Для нечётных n и критерия lc берём куб: gcd(3, 2^n-1)=1,
+    # поэтому это подстановка. В остальных случаях берём обращение с 0 -> 0.
+    # Порог проверяем вычислением на каждой выведенной таблице.
+    from math import gcd
+    polys = {3: 0xB, 4: 0x13, 5: 0x25, 6: 0x43, 7: 0x83, 8: 0x11B}
+    q = 1 << n
+    product, base = field_tables(n, polys[n])
+    if criterion == "lc" and n % 2 == 1:
+        base = [product[product[x][x]][x] for x in range(q)]
+
+    # Разные выходные отображения L(y) + t дают разные таблицы, т.к.
+    # base принимает все значения. У L образы базисных векторов независимы.
+    # При выборе i-го образа остаётся q-2^i вариантов вне построенной оболочки.
+    total = q
+    for i in range(n):
+        total *= q - (1 << i)
+    if not 1 <= count <= total:
+        raise ValueError("число подстановок вне размера выбранного семейства")
+    number = rng.randrange(total)
+    step = rng.randrange(1, total)
+    while gcd(step, total) != 1:
+        step = rng.randrange(1, total)
+    # Взаимно простой шаг обходит номера без повторений, даже при большом count.
+    for index in range(count):
+        started = time.perf_counter()
+        code, shift = divmod(number, q)
+        linear_map = [0]
+        for bit in range(n):
+            span = set(linear_map)
+            choices = [v for v in range(1, q) if v not in span]
+            code, position = divmod(code, len(choices))
+            image = choices[position]
+            linear_map += [v ^ image for v in linear_map]
+        sbox = [linear_map[y] ^ shift for y in base]
+        result = characteristics(n, sbox)
+        bound = {3: 4, 4: 8, 5: 8, 6: 16, 7: 16, 8: 32}
+        passed = {"dc": result[0] <= 6, "lc": result[3] <= bound[n],
+                  "deg": result[4] == n-1}
+        if len(set(sbox)) != q or not passed[criterion]:
+            raise RuntimeError("подстановка не прошла проверку")
+        print(n)
+        for start in range(0, q, 16):
+            print(hex_row(sbox[start:start+16]))
+        print("Подстановка %d, критерий %s" % (index+1, criterion), file=sys.stderr)
+        print_characteristics(n, sbox, result, sys.stderr)
+        print("Построение таблицы и проверка: %.4f с" % (time.perf_counter()-started),
+              file=sys.stderr)
+        number = (number + step) % total
+
+
+def field_image(value, root, product):
+    # Подстановка t = root в двоичный многочлен по схеме Горнера.
+    result = 0
+    for bit in range(value.bit_length()-1, -1, -1):
+        result = product[result][root] ^ ((value >> bit) & 1)
+    return result
+
+
+def build_matrix(n, kind, p, involutory, rng):
+    product, inverse = field_tables(8, p)
+    if kind == "circl":
+        # Проверенные первые строки над полем AES. Получены перебором случайных
+        # первых строк с отбрасыванием кандидата при первом нулевом миноре.
+        templates = {4: [2, 3, 1, 1], 5: [189, 27, 174, 190, 229],
+                     6: [24, 56, 60, 130, 155, 7], 7: [57, 115, 151, 72, 208, 223, 2],
+                     8: [70, 254, 237, 164, 177, 143, 57, 176]}
+        # Корень исходного модуля в новом поле задаёт изоморфизм. Он сохраняет
+        # ненулевые определители. Сдвиг первой строки переставляет столбцы,
+        # а общий ненулевой множитель умножает минор порядка k на scale^k.
+        roots = [a for a in range(256) if field_image(0x11B, a, product) == 0]
+        root = rng.choice(roots)
+        scale = rng.randrange(1, 256)
+        row = [product[scale][field_image(v, root, product)] for v in templates[n]]
+        offset = rng.randrange(n)
+        row = row[offset:] + row[:offset]
+        matrix = circulant(row)
+        params = "c = " + hex_row(row)
+    elif kind == "ffh":
+        size = 4 if n == 4 else 8
+        # U = {0,...,size-1} замкнуто по XOR. Множества a*U и b+a*U
+        # не пересекаются при b вне a*U. Формула Коши тогда зависит
+        # только от i xor j и сразу даёт полную MDS-матрицу FFH.
+        a = rng.randrange(1, 256)
+        space = [product[a][i] for i in range(size)]
+        b = rng.choice([v for v in range(256) if v not in space])
+        row = [inverse[b ^ v] for v in space]
+        if involutory:
+            row_sum = 0
+            for v in row:
+                row_sum ^= v
+            # Нулевая сумма дала бы нулевой образ вектора из единиц,
+            # что невозможно для невырожденной полной матрицы Коши.
+            row = [product[v][inverse[row_sum]] for v in row]
+        matrix = [[row[i ^ j] for j in range(n)] for i in range(n)]
+        params = "h (полная строка) = " + hex_row(row)
+    else:
+        points = rng.sample(range(256), 2*n)
+        x, y = points[:n], points[n:]
+        matrix = [[inverse[u ^ v] for v in y] for u in x]
+        params = "x = " + hex_row(x) + ", y = " + hex_row(y)
+    if zero_minor(matrix, product, inverse) is not None:
+        raise RuntimeError("матрица не прошла проверку миноров")
+    return matrix, params
+
+
+def generate_matrix(n, kind, p, involutory, rng):
+    start = time.perf_counter()
+    matrix, params = build_matrix(n, kind, p, involutory, rng)
+    elapsed = time.perf_counter() - start
+    print("8 %X" % p)
+    print(n)
+    for row in matrix:
+        print(" ".join(format(x, "02X") for x in row))
+    values = [x for row in matrix for x in row]
+    print(kind, "n =", n, params, file=sys.stderr)
+    print("Различных элементов:", len(set(values)), "единиц:", values.count(1),
+          "время: %.4f с" % elapsed, file=sys.stderr)
+
+
+def run_file(path):
+    with open(path, encoding="utf-8") as source:
+        lines = [line.strip() for line in source if line.strip()]
+    if not lines:
+        raise ValueError("пустой файл")
+    if len(lines[0].split()) == 1:
+        n, sbox = read_sbox(path)
+        print_characteristics(n, sbox, characteristics(n, sbox), sys.stdout)
+    else:
+        check_matrix(*read_matrix(lines))
+
+
+# Проверки из методички. Таблица AES взята из приложения.
+AES = """
+63 7C 77 7B F2 6B 6F C5 30 01 67 2B FE D7 AB 76
+CA 82 C9 7D FA 59 47 F0 AD D4 A2 AF 9C A4 72 C0
+B7 FD 93 26 36 3F F7 CC 34 A5 E5 F1 71 D8 31 15
+04 C7 23 C3 18 96 05 9A 07 12 80 E2 EB 27 B2 75
+09 83 2C 1A 1B 6E 5A A0 52 3B D6 B3 29 E3 2F 84
+53 D1 00 ED 20 FC B1 5B 6A CB BE 39 4A 4C 58 CF
+D0 EF AA FB 43 4D 33 85 45 F9 02 7F 50 3C 9F A8
+51 A3 40 8F 92 9D 38 F5 BC B6 DA 21 10 FF F3 D2
+CD 0C 13 EC 5F 97 44 17 C4 A7 7E 3D 64 5D 19 73
+60 81 4F DC 22 2A 90 88 46 EE B8 14 DE 5E 0B DB
+E0 32 3A 0A 49 06 24 5C C2 D3 AC 62 91 95 E4 79
+E7 C8 37 6D 8D D5 4E A9 6C 56 F4 EA 65 7A AE 08
+BA 78 25 2E 1C A6 B4 C6 E8 DD 74 1F 4B BD 8B 8A
+70 3E B5 66 48 03 F6 0E 61 35 57 B9 86 C1 1D 9E
+E1 F8 98 11 69 D9 8E 94 9B 1E 87 E9 CE 55 28 DF
+8C A1 89 0D BF E6 42 68 41 99 2D 0F B0 54 BB 16
+"""
+
+
+def self_test():
+    examples = [(3, "0 1 3 6 7 4 5 2", (2, 4, 2, 2, 2)),
+                (4, "E 4 D 1 2 F B 8 3 A 6 C 5 9 0 7", (8, 12, 3, 2, 2)),
+                (4, "C 5 6 B 9 0 A D 3 E F 8 4 7 1 2", (4, 8, 3, 2, 2)),
+                (8, AES, (4, 32, 7, 7, 2))]
+    for n, words, expected in examples:
+        sbox = [int(word, 16) for word in words.split()]
+        d, a, b, linear, degree, minimum, immunity = characteristics(n, sbox)
+        witness = sum((sbox[x] ^ sbox[x ^ a]) == b for x in range(1 << n))
+        if (d, linear, degree, minimum, immunity) != expected or witness != d:
+            raise RuntimeError("ошибка проверки S-блока n = " + str(n))
+    for m, p, row, ok, beta in [(4, 0x13, [2,3,1,1], True, 5),
+                                 (4, 0x13, [1,1,4,9], True, 5),
+                                 (4, 0x13, [1,2,4,8], False, 3),
+                                 (8, 0x11B, [2,3,1,1], True, 5)]:
+        product, inverse = field_tables(m, p)
+        matrix = circulant(row)
+        if (zero_minor(matrix, product, inverse) is None) != ok:
+            raise RuntimeError("ошибка проверки MDS")
+        if m == 4:
+            for mat in [matrix, list(zip(*matrix))]:
+                value, x, y = branch_number(mat, product)
+                for i in range(4):
+                    actual = 0
+                    for j in range(4):
+                        actual ^= product[mat[i][j]][x[j]]
+                    if actual != y[i]:
+                        raise RuntimeError("неверный вектор-свидетель")
+                if value != beta or sum(v != 0 for v in x+y) != beta:
+                    raise RuntimeError("ошибка коэффициента рассеивания")
+    print("Все четыре S-блока и четыре матрицы из PDF прошли проверку.")
+
+
+def command_line():
+    parser = argparse.ArgumentParser(description="Лабораторная работа. S-блоки и MDS-матрицы.",
+                                     allow_abbrev=False)
+    parser.add_argument("file", nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("-optimal", choices=["dc", "lc", "deg"])
+    mode.add_argument("-construction", choices=["circl", "ffh", "cauchi"])
+    mode.add_argument("-test", action="store_true")
+    parser.add_argument("-n", type=int)
+    parser.add_argument("-seed", type=int)
+    parser.add_argument("-count", type=int)
+    parser.add_argument("-poly")
+    parser.add_argument("-involutory", action="store_true")
+    args = parser.parse_args()
+    if args.optimal or args.construction:
+        if args.file or args.n is None:
+            parser.error("для генерации укажите -n без имени входного файла")
+        rng = random.Random(args.seed)
+        if args.optimal:
+            if not 3 <= args.n <= 8 or args.poly is not None or args.involutory:
+                parser.error("для S-блока требуется 3 <= n <= 8; допустимы -seed и -count")
+            generate_sboxes(args.n, args.optimal, 1 if args.count is None else args.count, rng)
+        else:
+            if not 4 <= args.n <= 8 or args.count is not None:
+                parser.error("для матрицы требуется 4 <= n <= 8; -count относится к S-блокам")
+            if args.involutory and (args.construction != "ffh" or args.n not in (4,8)):
+                parser.error("-involutory разрешён для ffh порядка 4 или 8")
+            p = int(args.poly, 16) if args.poly is not None else 0x11B
+            generate_matrix(args.n, args.construction, p, args.involutory, rng)
+    else:
+        if any(v is not None for v in (args.n, args.count, args.seed, args.poly)) or args.involutory:
+            parser.error("параметры генерации требуют выбора конструкции или критерия")
+        if args.test and not args.file:
+            self_test()
+        elif args.file and not args.test:
+            run_file(args.file)
+        else:
+            parser.error("укажите входной файл или режим работы")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        main()
+    else:
+        try:
+            command_line()
+        except (OSError, ValueError) as error:
+            print("Ошибка входных данных:", error, file=sys.stderr)
+            sys.exit(1)
+
+# Как запустить (Python 3.8 или новее, внешние библиотеки не нужны):
+# python lab_sbox_mds.txt sbox.txt
+# python lab_sbox_mds.txt matrix.txt
+# python lab_sbox_mds.txt -test
+# python lab_sbox_mds.txt -optimal=lc -n=8 -seed=2027 > sbox.txt
+# python lab_sbox_mds.txt -construction=ffh -n=8 -involutory > matrix.txt
+# Первый токен строки заголовка S-блока — n; у матрицы заголовок состоит
+# из двух чисел m и p. При генерации stdout содержит только входные данные,
+# stderr — характеристики, параметры и время. Для -count=k в stdout идут k
+# последовательных блоков, каждый начинается со строки n. Для проверки одного
+# блока сохраните его отдельно или используйте генерацию с -count=1.
+#
+# Доказательство из раздела 1.1. Коэффициент при произведении всех n переменных
+# равен XOR всех значений координатной функции (формула Мёбиуса). Подстановка
+# принимает каждое n-битовое значение ровно один раз. У каждой координаты
+# ровно 2^(n-1) единиц; при n >= 2 их число чётно. Поэтому коэффициент
+# монома степени n равен 0 у каждой координаты и deg S <= n-1.
+#
+# Аффинное преобразование выхода. Если T(x) = L(S(x)) + t, то разность
+# T(x)+T(x+a) равна L(S(x)+S(x+a)): меняется только номер столбца b.
+# Компонента с маской b превращается в компоненту S с маской L^T b плюс
+# константа. Маски переставляются, а знак коэффициента Уолша может смениться.
+# Значит, максимумы delta и |W| сохраняются. Степень не возрастает при
+# линейных комбинациях координат; применение L^(-1) даёт обратное неравенство.
+# Аффинная замена координат графа также сохраняет минимальную степень
+# аннулятора. Поэтому разные таблицы одного семейства имеют одни показатели.
+# Seed фиксирует серию. Без seed генератор получает системное начальное
+# состояние; между независимыми запусками совпадение теоретически возможно.
+#
+# Оценки. Пишем N=2^n для S-блока и q=2^m для поля матрицы.
+# Задание 1. Разностные строки: O(N^2) операций, O(N) памяти. Одна строка
+# Уолша: O(nN); все строки с вычислением скалярных произведений: O(nN^2).
+# Все преобразования Мёбиуса и поиск степеней: O(nN^2). Для иммунности
+# при фиксированном d имеется K=sum(C(2n,i), i=0..d) строк длины N бит.
+# Реализация просматривает N^2 масок, за O(n) на маску, и делает KN проверок
+# принадлежности. Затем выполняет до K min(K,N) сложений N-битовых строк.
+# Оценка в битовых операциях учитывает длину больших целых: построение
+# строк занимает до O(KN^2+nN^2) битовых операций (без учёта длины индексов).
+# Строки требуют O(KN) бит. Оценки суммируются до первой найденной зависимости.
+# Для нулевой булевой функции исходная программа выдаёт степень 0 по соглашению.
+#
+# Задание 2. Сложение в поле — XOR, умножение на t — сдвиг с редукцией.
+# Заполнение таблиц: O(q^2) операций над словами и O(q^2) памяти.
+# При поиске делителя достаточно степеней до m//2: если p=uv, хотя бы один
+# множитель имеет такую степень. Проверка занимает O(m*2^(m//2)) операций.
+# При проверке MDS рассматриваем до sum C(n,k)^2 = C(2n,n)-1 миноров
+# (сумма от k=1). Время O(sum C(n,k)^2 k^3), дополнительная память для
+# одного минора O(n^2), для списка наборов индексов O(k*C(n,k)) на порядок.
+# Нулевой минор означает ненулевой вектор ядра подматрицы; дополняем его
+# нулями вне выбранных столбцов. При k столбцах получаем w(x)<=k,
+# w(Mx)<=n-k, поэтому M не MDS. Для транспонированной матрицы миноры
+# те же с обменом индексов. Для MDS оба коэффициента равны n+1.
+# Перебор: 2^(mn)-1 ненулевых векторов для каждого из M и M^T.
+# В диапазоне задания время O(q^n * ceil(mn/chunk_bits)) операций
+# над упакованными словами, память O(2^chunk_bits + mn) помимо таблиц поля.
+# Вес слова учитывается один раз независимо от числа единичных битов в нём.
+#
+# Задание 3. Подготовка базовой таблицы O(N^2), построение одного выходного
+# отображения O(nN), затем та же полная проверка, что в задании 1.
+# Задание 4. После подготовки таблиц построение FFH и Коши занимает
+# O(q+n^2); для циркулянта дополнительно ищутся корни за O(q*m).
+# Основная работа у больших порядков — обязательная проверка всех миноров.
+# Для FFH квадрат полной матрицы равен (XOR h_i)^2 I: вне диагонали
+# слагаемые попарно сокращаются, на диагонали остаётся сумма квадратов.
+# При нормировке сумма равна 1. У усечённой матрицы сохраняются миноры,
+# но общего вывода об инволютивности для неё сделать нельзя.
+#
+# Контрольные результаты из запуска -test (delta, Lambda, NL, deg/min, AI):
+# n=3: 2, 4, 2, 2/2, 2. Первая таблица n=4: 8, 12, 2, 3/2, 2.
+# Вторая таблица n=4: 4, 8, 4, 3/2, 2. AES: 4, 32, 112, 7/7, 2.
+# В GF(16) первые два циркулянта из PDF дают 5/5, третий даёт 3/3.
+# У третьего строки (0,1), столбцы (1,2) дают определитель 2*2+4*1=0.
+# У MixColumns над GF(256) получено 5/5 по минорам, поскольку 8*4>24.
+#
+# Ниже фактические результаты запусков. Время зависит от компьютера.
+# По три подстановки каждого критерия при n=8 и по одной матрице каждого
+# вида для n=4,...,8. Параметры матриц записаны шестнадцатеричными числами.
+# -optimal=dc -n=8 -seed=2026 -count=3; весь запуск: 1.061 с
+# 8
+# 19 D3 A6 B7 D 66 8 DD 8C 3B 77 28 1C 5 EE A5
+# C6 F7 CC D0 72 DB 12 4 89 F 92 80 3E F5 CB B0
+# 2E 16 25 3A EB 97 60 A1 E2 F6 B8 7 C1 1E 8F 84
+# 56 D4 57 BA 96 48 55 59 5C E0 FE DC A0 39 43 AF
+# 44 F4 4C 9F 9C B D1 9B AE F9 6 40 21 DF 46 90
+# AD 62 38 C7 5D 15 49 D2 65 C5 52 F0 0 67 D8 AB
+# 61 CE ED 71 7C 64 86 93 1B 78 31 D9 A7 9D 34 E4
+# A4 91 76 E5 26 3D F3 69 5B 2D 17 5E E9 1F E 68
+# A2 29 E3 C4 BC 4B 18 8D DE FF DA 9E 7D B5 95 C8
+# 13 FD 6D 70 54 2B 2F 81 11 CD 35 87 79 BF 4D 14
+# D5 85 FA 4E A 5F 33 B6 B9 6B 8A 1A 2C 42 BB BE
+# B1 CF E8 1 EC C 6E E7 2 C0 6A A3 7E B4 83 47
+# 3C BD 30 45 F8 FC 24 D7 AA 73 AC F2 3 58 8B 88
+# C2 94 27 74 9 32 63 20 10 E1 C3 36 99 B3 FB 37
+# D6 7B 50 EA 6F 1D E6 41 5A F1 9A A9 A8 CA 22 7A
+# EF 98 82 2A 51 B2 7F 6C 75 53 4F 23 4A C9 3F 8E
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 202)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3356 с на построение таблицы и проверку
+# 8
+# AA B 5E 2B F2 C8 DF C0 EB A BD 5D 87 E7 15 AD
+# 82 75 B5 F8 90 1E 4C 36 C6 D0 84 2 27 57 BA 24
+# 83 B0 65 DB 38 A9 16 51 FC A4 31 C5 8D A5 18 FE
+# EE 4 3F 13 78 81 1D F4 D9 DE B1 11 80 28 67 9A
+# 68 86 7D BC 4F 2C 29 40 4B BE 14 94 99 E2 4A A6
+# B8 34 F9 53 8 43 50 DA 3B 71 12 7A CA 19 ED 66
+# C7 97 E6 63 5B EA DC 55 88 A7 3D 3C 8F 9E 10 22
+# 7C 77 6C F3 96 D4 89 D2 D6 70 61 FB 1A 74 1 3
+# A2 8C 2D A0 CD 72 7B 3A 33 60 CF 6D 8A 9 8B 49
+# 9D 42 2E B2 CC AE 52 D3 BF 64 C1 D 76 3E AC 92
+# D5 2F 4D 5F FD 2A 1F FA E0 F0 35 59 A1 B6 C2 EF
+# F5 46 CB 1B 37 23 DD D1 E8 5C 21 73 79 D8 F1 9B
+# 5 1C EC B9 6F 93 B4 F7 B7 41 69 58 39 25 E4 17
+# 7E 5A 47 4E E CE E5 48 6E F AF 32 62 D7 9C E3
+# 26 54 30 E9 C 56 0 45 7 AB 91 44 95 6B 6A 85
+# C4 B3 20 7F E1 6 A8 FF 9F C3 8E BB A3 98 F6 C9
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 161)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3318 с на построение таблицы и проверку
+# 8
+# 3B 42 92 1F FE 94 B6 4B 53 38 19 8 73 3C C5 11
+# B9 8A C6 C1 51 80 7A 2 1B 43 E9 E7 70 37 33 EA
+# C3 C 82 6 8D A1 5F 67 71 B4 28 81 4C CE D0 91
+# 99 B7 A7 95 9F 23 1A AE E6 CC 76 75 59 85 62 6E
+# 97 9 55 63 E0 35 FF 15 50 83 BF E1 F4 F6 2A 54
+# D3 E2 BB 87 D8 8F 1D 7C 17 3A EF 7F 74 AA 3 18
+# 61 7B 46 D2 58 29 2C D7 86 2E 47 3D AC DE F BA
+# 2F 6A 27 84 1 F3 FC A3 13 40 32 5B 30 F0 7D 9D
+# E4 36 4F 4 5E A0 5 6D C8 48 BE 5D 66 A2 1C B0
+# 44 F5 D5 EC 24 8B FD D9 F9 F8 31 12 10 DD 6B B1
+# 89 AF 0 E8 B 65 FA 21 16 1E 98 B8 7E 5C AB E3
+# D4 45 E 4A 78 C0 56 39 C9 72 20 DA E5 9C 64 14
+# CD 60 79 A9 BD CB BC 34 26 6F ED C2 F7 90 A6 25
+# CF 22 3F 9A 88 C4 DC CA C7 F2 F1 B2 A8 69 3E 8C
+# A AD 52 B3 68 4D 7 DF 2D 41 2B A5 9B D 77 93
+# FB 96 5A B5 6C 57 DB EB A4 D1 D6 49 9E 8E 4E EE
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 121)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3470 с на построение таблицы и проверку
+# -optimal=lc -n=8 -seed=2027 -count=3; весь запуск: 1.060 с
+# 8
+# B 89 CE 80 A2 B4 45 42 EF E3 FA 9C EC 6B E4 2B
+# F4 63 C 6C 1D 40 27 BF 8 93 BE 15 4 52 DA 56
+# 9E 14 B2 37 3 59 B6 18 1E B7 9F 5A 22 DD A 26
+# F7 5F 23 AE 8D A6 12 E8 F 2F 7E 96 CC D2 8A D3
+# 5C 86 95 90 75 A0 B8 A3 7 A8 8E 6F 81 73 6D 8F
+# E2 87 6 20 DB F1 72 5D 51 11 C4 B5 8C 60 A5 E0
+# 62 3D 1 F8 D6 85 17 6A 3A E5 1B 71 1A A1 FC 1C
+# FF 5B 2E C8 57 E1 50 AB D9 7B C0 3E 32 9 47 7F
+# FD 48 CA C5 AC 43 DF 3B A7 AA 94 44 2 B1 68 3F
+# F3 9B 98 2C C6 79 4A C1 C2 D8 28 C3 31 49 41 25
+# 8B F2 4D A4 74 EA 2A 54 4B 9A ED EE AF 5E 7A 9D
+# 82 E9 E6 58 D5 76 7D F9 BD F6 4E 29 E7 65 F0 B9
+# 35 78 CF 88 7C 4F 66 BA 34 C9 36 84 69 3C 39 DC
+# C7 BC 83 1F 91 FE 53 55 16 FB 13 CD 92 B3 99 19
+# 6E 0 F5 D7 A9 38 2D BB D 61 77 D1 5 E 64 D4
+# 30 46 24 AD 21 67 33 4C CB 10 70 B0 97 EB D0 DE
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 130)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3441 с на построение таблицы и проверку
+# 8
+# C2 B9 1D 2E 19 BA F1 DB 1F 74 89 2F 2A AD 5E 23
+# 34 D9 E8 87 61 D 48 FB F7 71 18 15 9C B1 68 AE
+# F9 F6 73 22 B6 F0 6C 9D 54 8F 1A C5 B4 42 21 AB
+# 1 39 57 72 A6 6 3F 35 DD 3C 3B 8D CB 1C 8C FF
+# C E7 B8 44 7A CF D1 FA A9 BB 93 B2 CD B3 64 70
+# 97 4 4A 62 8B C8 50 EF 84 A BF 59 45 EC 33 41
+# 3A 80 60 5F 3 D2 C3 4E AA BD A8 65 4B 2C 40 82
+# 75 26 DF D4 4D A2 67 8E 5D C7 A0 B5 DE 14 27 D8
+# A3 79 2 5C A4 38 94 49 E5 6D 5B 12 55 46 98 56
+# 1E 5 30 9 69 11 AF 43 76 BE 16 95 EB 9A EE 9E
+# 6F FD 85 D0 99 E3 C0 78 4C E6 C9 FC 91 DA 24 CC
+# F8 D6 88 13 36 4F E BC 2D E2 B0 F5 6B 10 2B 32
+# F4 F2 FE 5A ED 53 25 7 17 37 C1 31 7B 63 9F A1
+# 8A CE 1B B7 A7 96 52 9B 20 6A DC 28 92 90 D3 7E
+# 51 83 D7 E0 58 7C EA E4 B F AC 29 7F 3E F3 D5
+# 8 C4 7D 47 81 C6 3D 66 E1 E9 86 A5 6E 0 CA 77
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 123)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3285 с на построение таблицы и проверку
+# 8
+# 79 C AE 2F 2E 61 F8 32 68 1E E0 84 AF 8F D4 E7
+# 9 F4 B3 45 36 AD 91 DD BE 35 85 4D C8 EF 7E E2
+# 1B 15 F3 4C 2 53 FE 63 F1 A6 43 94 C4 B4 21 C9
+# CE C1 9C 58 1 23 87 A2 74 EA 7 60 31 5 CB 5D
+# 6 BD A7 F2 BB B1 17 76 F CA C6 82 77 29 1D 9E
+# 46 E5 57 5B 26 5C 71 5E 28 40 4A 39 59 33 E4 D9
+# AC A8 9D 7F 8 7A D2 D7 62 8C A4 B6 FC E9 72 6E
+# B5 CC B2 3C BA 81 70 D B9 52 47 6F 19 E6 67 5F
+# 2A D6 A3 12 C7 6A 2B 3A 7B 55 FF A0 5A 34 48 37
+# C3 4E 89 2D D5 CD 49 1F D8 E1 20 80 DE 8E F5 E
+# 93 9B 83 BC E3 3D BF 7D 11 16 F7 30 0 99 A DC
+# B0 FA 4B B CF 7C C0 27 42 96 44 78 13 66 4 4F
+# D3 95 F6 54 98 1C A1 88 8B 64 14 22 10 F0 A5 EC
+# 8D 1A E8 A9 AA ED B7 25 8A B8 DF 69 6D AB D1 3B
+# DA C5 51 50 92 FD 75 D0 EB 6B 24 C2 90 2C 3E 97
+# 86 3F 56 9F 3 F9 41 DB FB 18 EE 6C 38 65 9A 73
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 117)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3376 с на построение таблицы и проверку
+# -optimal=deg -n=8 -seed=2028 -count=3; весь запуск: 1.120 с
+# 8
+# 5 67 27 F D7 72 2D D3 21 BA 5A 1C FF 6E 44 D0
+# CC D5 FB 90 A0 DE 4B 17 DB 59 C4 1B 40 5B 8F 7B
+# 11 C8 5F C3 BE 3E 7F 53 7E AC C2 E0 B8 71 D6 98
+# 12 13 6B 4C 47 F7 E5 DF 25 F0 15 AA 2A 34 B9 E7
+# CD 22 74 87 70 DA E9 4 9E 61 99 4E DC 5D 43 4A
+# 69 F1 4D B5 5C 3F 8E 1E 85 3B 91 A1 94 B 29 64
+# 6 75 B3 57 14 FC 16 BD 8B 97 8D 50 5E 9 77 73
+# A9 33 23 A A8 B7 56 BF 51 E6 B1 AB 30 8 20 C6
+# A4 65 7 42 41 0 7C 58 24 6C A7 FE 6D 81 B0 78
+# 32 E2 3C 2E 9C EB 68 62 BC 82 E 6F EE B6 D 46
+# 6A E1 96 FA A3 D2 3 76 BB 31 2C F2 9F C0 35 CF
+# 2 C 49 ED CA AE CB 84 1A C1 48 DD 9A F8 EC 3A
+# CE 38 F4 B4 18 9B 26 E4 1D D9 10 2F 63 A6 55 A2
+# 4F C9 D1 AD 54 7A 88 A5 C5 89 36 F9 8A 8C EF 80
+# 9D 60 1F C7 B2 86 FD 37 28 D8 7D EA 93 F6 2B 19
+# 3D F3 95 92 66 F5 E3 45 D4 E8 83 52 79 1 39 AF
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 98)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3802 с на построение таблицы и проверку
+# 8
+# 2C F0 49 E3 40 59 86 93 42 68 F3 41 EA F 7D A3
+# F5 98 39 1A 35 BF 89 66 84 C3 E2 A2 AE 1B 7C A6
+# 6D 26 C8 1 BB 24 75 C 9D F1 E9 8C B0 69 A8 D
+# 5D B5 34 6A 4D FD B7 57 91 1E BE FA 65 EB 58 6F
+# 1D 72 52 6B 81 6C 73 C4 6 FB E5 B2 67 10 9E 61
+# EC F6 82 9C F8 CC 94 99 B3 1F F2 DD C9 30 55 C0
+# 1C BA 97 DF 56 DA 8E 8B AF F9 A4 3C 20 E8 62 B1
+# CA 8 9A D8 22 44 37 53 D4 87 4F 12 38 0 AA 3A
+# E6 28 F4 76 46 17 45 2B 79 D7 D6 2 3F 60 A7 96
+# E0 54 FC B6 DE AB 4 CB 63 50 B E7 90 AC 3B A5
+# DC 64 11 D1 5 7B 27 8A 80 D0 6E C6 EE 31 3 C5
+# CF D3 51 A0 FE 29 16 5B 4A D9 B9 8F D5 9 48 F7
+# 2D 2F CD 74 92 3D A1 5F A9 5C 85 5E 23 3E 7 ED
+# 5A CE 4B 19 EF 4E 9F E A 77 33 E1 47 4C 78 88
+# 36 13 71 D2 7F 83 32 DB BD B4 AD 43 2A 15 8D 7A
+# 14 2E 21 C2 18 25 BC 95 70 9B B8 E4 7E FF C7 C1
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 220)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3563 с на построение таблицы и проверку
+# 8
+# 53 4 16 CC AF 3F 89 23 FB 49 E5 1A 75 58 E3 E0
+# 87 CE F9 F2 C3 F3 52 27 DD 26 79 55 6F 47 56 63
+# CA B CB 36 C5 5F EF B9 4D B1 94 D1 28 FC D C
+# 9 AB 76 1D 20 8B FF 51 77 C4 46 5C C6 C0 8A 9E
+# 25 38 D2 A8 5E 7F 8D F1 E1 E9 AE 7C 92 AA AC F0
+# 17 66 BF F8 8 FD F4 7B C9 71 50 61 7E 40 5 C7
+# 90 70 15 35 E4 B6 85 6 DA BD 37 7A 69 21 11 9D
+# 9F 8F 9A E2 3D 99 97 67 D8 3C 74 FE 4C 83 59 18
+# 4F 65 32 E CD 7D 2C 84 D5 39 8C D7 9B 45 D6 A0
+# 2D B0 3E 4A 80 EC B5 2A A4 86 6E FA C2 3B AD 82
+# D4 73 1F 5B 0 81 BE B3 EB EE 2B A5 43 F5 62 44
+# 1C F 33 1 6A D0 C8 6B F7 57 91 30 6D 3A A3 D3
+# E6 B2 48 5A 96 CF B4 5D B8 BC 68 E8 88 2E 54 A2
+# DE A9 42 13 F6 C1 19 ED DB BB A1 98 78 95 60 E7
+# 22 4B D9 BA B7 A 14 3 A7 1E 8E 4E 31 29 64 34
+# 9C 7 DC 93 A6 EA 12 41 6C 2F 24 1B 2 DF 10 72
+# n = 8
+# bijective: yes
+# differential uniformity: 4    (a = 1, b = 87)
+# linear characteristic: 32    nonlinearity: 112
+# algebraic degree: 7   min component degree: 7
+# graph algebraic immunity: 2
+# 0.3361 с на построение таблицы и проверку
+# circl n = 4 c = 53 1 52 52
+# Различных элементов: 3 единиц: 4 время: 0.0043 с
+# 8 11B
+# 4
+# 53 01 52 52
+# 52 53 01 52
+# 52 52 53 01
+# 01 52 52 53
+# ffh n = 4 h (полная строка) = 24 AB DF 10
+# Различных элементов: 4 единиц: 0 время: 0.0036 с
+# 8 11B
+# 4
+# 24 AB DF 10
+# AB 24 10 DF
+# DF 10 24 AB
+# 10 DF AB 24
+# cauchi n = 4 x = 3C A3 34 72, y = D7 FB E1 7A
+# Различных элементов: 16 единиц: 0 время: 0.0044 с
+# 8 11B
+# 4
+# E3 0F F8 F5
+# 10 18 37 8B
+# EB E6 DB E9
+# B8 9E 6D E8
+# n=4, сравнение (различных, единиц): circl 3 единиц: 4 | ffh 4 единиц: 0 | cauchi 16 единиц: 0
+# circl n = 5 c = B2 82 41 84 83
+# Различных элементов: 5 единиц: 0 время: 0.0041 с
+# 8 11B
+# 5
+# B2 82 41 84 83
+# 83 B2 82 41 84
+# 84 83 B2 82 41
+# 41 84 83 B2 82
+# 82 41 84 83 B2
+# ffh n = 5 h (полная строка) = 87 64 F4 3C 98 39 99 C0
+# Различных элементов: 8 единиц: 0 время: 0.0051 с
+# 8 11B
+# 5
+# 87 64 F4 3C 98
+# 64 87 3C F4 39
+# F4 3C 87 64 99
+# 3C F4 64 87 C0
+# 98 39 99 C0 87
+# cauchi n = 5 x = 3C A3 34 72 D7, y = FB E1 7A 1 29
+# Различных элементов: 25 единиц: 0 время: 0.0042 с
+# 8 11B
+# 5
+# 0F F8 F5 BB 2B
+# 18 37 8B 2E 95
+# E6 DB E9 39 40
+# 9E 6D E8 85 F0
+# 30 66 E7 E2 41
+# n=5, сравнение (различных, единиц): circl 5 единиц: 0 | ffh 8 единиц: 0 | cauchi 25 единиц: 0
+# circl n = 6 c = 9A 56 40 5C B 88
+# Различных элементов: 6 единиц: 0 время: 0.0078 с
+# 8 11B
+# 6
+# 9A 56 40 5C 0B 88
+# 88 9A 56 40 5C 0B
+# 0B 88 9A 56 40 5C
+# 5C 0B 88 9A 56 40
+# 40 5C 0B 88 9A 56
+# 56 40 5C 0B 88 9A
+# ffh n = 6 h (полная строка) = 87 64 F4 3C 98 39 99 C0
+# Различных элементов: 8 единиц: 0 время: 0.0054 с
+# 8 11B
+# 6
+# 87 64 F4 3C 98 39
+# 64 87 3C F4 39 98
+# F4 3C 87 64 99 C0
+# 3C F4 64 87 C0 99
+# 98 39 99 C0 87 64
+# 39 98 C0 99 64 87
+# cauchi n = 6 x = 3C A3 34 72 D7 FB, y = E1 7A 1 29 38 93
+# Различных элементов: 36 единиц: 0 время: 0.0110 с
+# 8 11B
+# 6
+# F8 F5 BB 2B CB 62
+# 37 8B 2E 95 88 2C
+# DB E9 39 40 B0 48
+# 6D E8 85 F0 AB 0D
+# 66 E7 E2 41 B3 2D
+# FD 7E 7D AE A3 F4
+# n=6, сравнение (различных, единиц): circl 6 единиц: 0 | ffh 8 единиц: 0 | cauchi 36 единиц: 0
+# circl n = 7 c = AC BD 53 E 6A 8A 37
+# Различных элементов: 7 единиц: 0 время: 0.0130 с
+# 8 11B
+# 7
+# AC BD 53 0E 6A 8A 37
+# 37 AC BD 53 0E 6A 8A
+# 8A 37 AC BD 53 0E 6A
+# 6A 8A 37 AC BD 53 0E
+# 0E 6A 8A 37 AC BD 53
+# 53 0E 6A 8A 37 AC BD
+# BD 53 0E 6A 8A 37 AC
+# ffh n = 7 h (полная строка) = 87 64 F4 3C 98 39 99 C0
+# Различных элементов: 8 единиц: 0 время: 0.0137 с
+# 8 11B
+# 7
+# 87 64 F4 3C 98 39 99
+# 64 87 3C F4 39 98 C0
+# F4 3C 87 64 99 C0 98
+# 3C F4 64 87 C0 99 39
+# 98 39 99 C0 87 64 F4
+# 39 98 C0 99 64 87 3C
+# 99 C0 98 39 F4 3C 87
+# cauchi n = 7 x = 3C A3 34 72 D7 FB E1, y = 7A 1 29 38 93 32 E6
+# Различных элементов: 45 единиц: 0 время: 0.0140 с
+# 8 11B
+# 7
+# F5 BB 2B CB 62 E5 C4
+# 8B 2E 95 88 2C 6A 31
+# E9 39 40 B0 48 7B AE
+# E8 85 F0 AB 0D 1D D8
+# E7 E2 41 B3 2D 0E 45
+# 7E 7D AE A3 F4 27 40
+# 88 B1 A9 8B 97 63 D1
+# n=7, сравнение (различных, единиц): circl 7 единиц: 0 | ffh 8 единиц: 0 | cauchi 45 единиц: 0
+# circl n = 8 c = F3 F5 90 92 CA E C0 74
+# Различных элементов: 8 единиц: 0 время: 0.0676 с
+# 8 11B
+# 8
+# F3 F5 90 92 CA 0E C0 74
+# 74 F3 F5 90 92 CA 0E C0
+# C0 74 F3 F5 90 92 CA 0E
+# 0E C0 74 F3 F5 90 92 CA
+# CA 0E C0 74 F3 F5 90 92
+# 92 CA 0E C0 74 F3 F5 90
+# 90 92 CA 0E C0 74 F3 F5
+# F5 90 92 CA 0E C0 74 F3
+# ffh n = 8 h (полная строка) = 87 64 F4 3C 98 39 99 C0
+# Различных элементов: 8 единиц: 0 время: 0.0516 с
+# 8 11B
+# 8
+# 87 64 F4 3C 98 39 99 C0
+# 64 87 3C F4 39 98 C0 99
+# F4 3C 87 64 99 C0 98 39
+# 3C F4 64 87 C0 99 39 98
+# 98 39 99 C0 87 64 F4 3C
+# 39 98 C0 99 64 87 3C F4
+# 99 C0 98 39 F4 3C 87 64
+# C0 99 39 98 3C F4 64 87
+# cauchi n = 8 x = 3C A3 34 72 D7 FB E1 7A, y = 1 29 38 93 32 E6 5 A0
+# Различных элементов: 53 единиц: 0 время: 0.0638 с
+# 8 11B
+# 8
+# BB 2B CB 62 E5 C4 35 F9
+# 2E 95 88 2C 6A 31 65 F6
+# 39 40 B0 48 7B AE 45 D8
+# 85 F0 AB 0D 1D D8 3C AE
+# E2 41 B3 2D 0E 45 AE 3C
+# 7D AE A3 F4 27 40 41 F0
+# B1 A9 8B 97 63 D1 C6 FE
+# 06 CA 37 4E A7 F9 82 C4
+# n=8, сравнение (различных, единиц): circl 8 единиц: 0 | ffh 8 единиц: 0 | cauchi 53 единиц: 0
+#
+# Выводы по полученным примерам. При порядке 8 циркулянт и FFH используют
+# по 8 различных коэффициентов, матрица Коши — 53. У циркулянта элементы
+# повторяются при циклическом сдвиге, у FFH — по правилу i xor j, поэтому
+# одни и те же произведения на константы можно использовать повторно.
+# Для n=4 в циркулянте четыре единицы: для этих позиций умножение можно
+# пропустить. При других seed число единиц и число разных элементов Коши
+# может измениться. У всех построенных матриц оба коэффициента равны n+1.
