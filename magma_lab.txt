@@ -1,0 +1,569 @@
+===== lab/README.txt =====
+«Магма». Запуск после распаковки
+Требуется Python 3.8+ без сторонних пакетов. Перейдите в папку lab.
+python check.py        — известные ответы для шифра и пяти режимов
+python stand.py        — пять скрытых опытов в случайном порядке
+python properties.py   — сравнение блоков до и после изменения
+
+Пример в Windows (командная строка cmd.exe):
+cd различение_CTR
+set K=ffeeddccbbaa99887766554433221100f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+python crypt.py input.txt --key %K% --iv 12345678 > cipher.txt
+python decrypt.py cipher.txt --key %K% --iv 12345678
+Результат должен совпасть с input.txt после удаления пробелов.
+Под Linux/macOS подставьте ключ непосредственно вместо %K%.
+
+Оракулы в пяти папках — Python-скрипты, соответствующие crypt.exe и decrypt.exe
+на схеме. Режим уже выбран папкой. Обе команды читают байты из текстового
+файла в hex и печатают результат в hex. Открытый текст из четырёх блоков
+взят из приложения А.2. В ECB опустите --iv. Для OFB и CFB пример IV:
+1234567890abcdef234567890abcdef1. Для CBC в примере А.2 IV равен
+1234567890abcdef234567890abcdef134567890abcdef12.
+Чтобы повторить свойства из конспекта при m=n, задайте для этих трёх режимов
+8 байт IV, например 1234567890abcdef. Длина ключа всегда 32 байта.
+В ECB и CBC вход состоит из целых блоков, автоматического дополнения нет.
+В остальных режимах последний фрагмент может быть короче 8 байт.
+
+Как работает стенд
+В каждом опыте выбирается один ключ и один режим. Определитель получает
+только две функции. Каждый вызов заново начинает сообщение. Для опытов
+разрешено управлять общим 8-байтовым параметром: в ECB он игнорируется,
+CTR использует его первые 4 байта, остальные режимы используют все 8 (m=n).
+Это условие учебного опыта, а не правило выбора IV для шифрования файлов.
+На схеме возможность выбора IV не уточнена. Определитель использует её
+для отдельной проверки OFB: на нулевом тексте C1=E(IV), C2=E(C1).
+При новом IV=C1 первая гамма обязана равняться прежней второй. В CTR старый
+второй вход шифра заканчивается счётчиком 1, новый первый — счётчиком 0.
+При полном блоке и одном ключе их шифрованные значения различны.
+Решение стенда основано на наблюдаемых признаках: редкое случайное совпадение
+на других шагах может дать неверную догадку. Истинный режим выводится в конце.
+
+Как читать properties.py
+Опыт использует одинаковые 8-байтовые блоки ABCDEFGH и печатает число
+различающихся битов. В ECB повторяется весь шифроблок. При перестановке
+блоков число отличий от той же перестановки открытого текста равно нулю.
+В CTR полные равные открытые блоки дают разные шифроблоки: счётчики различны,
+а блочное шифрование взаимно однозначно.
+При одиночной инверсии C1 в CTR и OFB изменяется ровно один бит A1.
+В CBC нарушается A1, тот же бит меняется в A2. В CFB этот бит меняется в A1,
+а A2 расшифровывается с другой гаммой. Выражение «нарушается блок» не задаёт
+точное число изменённых битов. В CBC с m=n инверсия бита IV меняет только
+этот бит A1, поскольку A1=D(C1) XOR IV.
+При вставке/удалении целого блока в ECB сохранившиеся блоки читаются верно.
+В CBC и CFB (m=n) первый сохранившийся блок после правки зависит от неверного
+предшественника, со следующего сохранившегося блока расшифрование верно.
+В CTR/OFB после вставки или пропуска гамма сдвинута относительно данных.
+При вставке/потере одного байта границы полных сегментов нарушаются и
+у ECB, CBC, CFB. В отчёте суффиксы сравниваются со сдвигом; отсчёт блоков
+в каждом сравнении начинается заново. У ECB/CBC неполный хвост отбрасывается
+только при демонстрации повреждения, файловый интерфейс выдаёт ошибку.
+В CFB с m=n вычисление C_i требует C_(i−1), поэтому шифрование одной цепочки
+последовательно. При расшифровании все C_i уже доступны, что позволяет
+вычислять A_i независимо. Если регистр длиннее блока, зависимость и время
+восстановления после ошибок определяются длиной регистра.
+
+Источники
+ГОСТ Р 34.12-2015, алгоритм «Магма»; RFC 8891, приложение А.
+https://www.rfc-editor.org/rfc/rfc8891.html
+ГОСТ Р 34.13-2015, пункты 5.1–5.5 и контрольные примеры А.2.1–А.2.5.
+https://base.garant.ru/71701184/ca86e7ef73a68c8d6013017df3d00d17/
+
+
+===== lab/check.py =====
+"""Независимые ожидаемые значения из RFC 8891 и приложения А.2 ГОСТ Р 34.13."""
+from magma import transform
+from stand import make_oracles, identify
+
+key = bytes.fromhex("ffeeddccbbaa99887766554433221100f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+plain = bytes.fromhex("92def06b3c130a59 db54c704f8189d20 4a98fb2e67a8024c 8912409b17b57e41")
+iv2 = "1234567890abcdef234567890abcdef1"
+vectors = [
+    ("ECB", "", "2b073f0494f372a0 de70e715d3556e48 11d8d9e9eacfbc1e 7c68260996c67efb"),
+    ("CTR", "12345678", "4e98110c97b7b93c 3e250d93d6e85d69 136d868807b2dbef 568eb680ab52a12d"),
+    ("OFB", iv2, "db37e0e266903c83 0d46644c1f9a089c a0f83062430e327e c824efb8bd4fdb05"),
+    ("CBC", iv2 + "34567890abcdef12", "96d1b05eea683919 aff76129abb937b9 5058b4a1c4bc0019 20b78b1a7cd7e667"),
+    ("CFB", iv2, "db37e0e266903c83 0d46644c1f9a089c 24bdd2035315d38b bcc0321421075505"),
+]
+
+
+def check(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+
+
+if __name__ == "__main__":
+    p = bytes.fromhex("fedcba9876543210")
+    c = bytes.fromhex("4ee901e5c2d8ca3d")
+    check(transform(p, "ECB", key) == c, "RFC 8891")
+    for mode, iv_hex, expected in vectors:
+        iv = bytes.fromhex(iv_hex)
+        cipher = bytes.fromhex(expected)
+        check(transform(plain, mode, key, iv) == cipher, mode + " зашифрование")
+        check(transform(cipher, mode, key, iv, True) == plain, mode + " расшифрование")
+        if mode in ("CTR", "OFB", "CFB"):
+            for length in (0, 1, 7, 8, 9, 19):
+                check(transform(plain[:length], mode, key, iv) == cipher[:length], "хвост")
+                check(transform(cipher[:length], mode, key, iv, True) == plain[:length], "хвост")
+        guess, reason = identify(*make_oracles(mode))
+        check(guess == mode, reason)
+        print(mode, "OK")
+
+
+===== lab/file_io.py =====
+"""Файловый интерфейс. Вход и выход записаны в hex, пробелы допустимы."""
+import argparse
+from pathlib import Path
+from magma import transform
+
+
+def run(mode, decrypt=False):
+    parser = argparse.ArgumentParser(description="Магма, режим " + mode)
+    parser.add_argument("input", type=Path, help="файл с данными в hex")
+    parser.add_argument("--key", required=True, help="256-битный ключ в hex")
+    if mode != "ECB":
+        parser.add_argument("--iv", required=True, help="синхропосылка в hex")
+    args = parser.parse_args()
+    try:
+        data = bytes.fromhex(args.input.read_text(encoding="utf-8-sig"))
+        key = bytes.fromhex(args.key)
+        iv = bytes.fromhex(args.iv) if mode != "ECB" else b""
+        print(transform(data, mode, key, iv, decrypt).hex())
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"Ошибка: {error}\n")
+
+
+===== lab/magma.py =====
+"""Учебная реализация. Во всех режимах сегмент равен 8 байтам."""
+# Задача 1. «Магма» по ГОСТ Р 34.12-2015 работает с блоком в 64 бита.
+# Восемь строк ниже задают восемь подстановок. Номер строки — позиция
+# 4-битной группы в слове (считая от младшей), столбец — значение этой группы.
+SBOX = [
+    (12,4,6,2,10,5,11,9,14,8,13,7,0,3,15,1),
+    (6,8,2,3,9,10,5,12,1,14,4,7,11,13,0,15),
+    (11,3,5,8,2,15,10,13,14,1,7,4,12,9,6,0),
+    (12,8,2,1,13,4,15,6,7,0,10,5,3,14,9,11),
+    (7,15,5,10,8,1,6,13,0,9,3,14,11,4,2,12),
+    (5,13,15,6,9,2,12,10,11,7,8,1,4,3,14,0),
+    (8,14,2,5,6,9,1,12,15,4,11,0,13,10,3,7),
+    (1,7,14,13,0,5,8,3,4,15,10,6,9,12,11,2),
+]
+
+
+def round_keys(key):
+    if len(key) != 32:
+        raise ValueError("Ключ должен занимать 32 байта.")
+    # 256-битный ключ делим на восемь 32-битных слов, старшее слово идёт первым.
+    # Раунды 1–24 трижды обходят слова по порядку, раунды 25–32 — в обратном порядке.
+    words = []
+    for i in range(0, 32, 4):
+        words.append(int.from_bytes(key[i:i+4], "big"))
+    return words * 3 + words[::-1]
+
+
+def round_function(right, key):
+    # Сложим правую половину блока с раундовым ключом по модулю 2^32.
+    # Затем заменим каждую из восьми цифр по её таблице. Два сдвига в return
+    # вместе дают циклический сдвиг влево на 11: выпавшие биты возвращаются справа.
+    value = (right + key) & 0xffffffff
+    substituted = 0
+    for i in range(8):
+        digit = (value >> (4 * i)) & 15
+        substituted |= SBOX[i][digit] << (4 * i)
+    return ((substituted << 11) | (substituted >> 21)) & 0xffffffff
+
+
+def block(data, keys):
+    left = int.from_bytes(data[:4], "big")
+    right = int.from_bytes(data[4:], "big")
+    # Раунд сети Фейстеля переводит (L, R) в (R, L XOR g(R)).
+    # Обратимость следует из (L XOR g(R)) XOR g(R) = L. Поэтому один и тот же
+    # код блока годится для расшифрования при обратном порядке раундовых ключей.
+    for key in keys:
+        left, right = right, left ^ round_function(right, key)
+    # После последнего раунда отменяем обмен половин.
+    return right.to_bytes(4, "big") + left.to_bytes(4, "big")
+
+
+def xor(data, mask):
+    result = bytearray()
+    for i in range(len(data)):
+        result.append(data[i] ^ mask[i])
+    return bytes(result)
+
+
+def transform(data, mode, key, iv=b"", decrypt=False):
+    """ECB/CBC получают целые блоки. В потоковых режимах возможен короткий хвост."""
+    keys = round_keys(key)
+    if mode not in ("ECB", "CTR", "OFB", "CBC", "CFB"):
+        raise ValueError("Неизвестный режим.")
+    if mode in ("ECB", "CBC") and len(data) % 8:
+        raise ValueError("Для ECB и CBC требуется целое число 8-байтовых блоков.")
+    if mode == "ECB" and iv:
+        raise ValueError("В ECB синхропосылка отсутствует.")
+    if mode == "CTR" and (len(iv) != 4 or len(data) > 8 * 2**32):
+        raise ValueError("CTR требует 4 байта IV и допускает до 2^32 блоков.")
+    if mode in ("OFB", "CBC", "CFB") and (not iv or len(iv) % 8):
+        raise ValueError("Длина регистра должна быть положительной и кратной 8 байтам.")
+
+    # Задача 2. Ниже пять режимов из пп. 5.1–5.5 ГОСТ Р 34.13-2015.
+    # Обозначения: A_i — открытый блок, C_i — шифроблок, E и D — зашифрование
+    # и расшифрование одного блока «Магмы» с данным ключом. Размер сегмента
+    # здесь 8 байт. В OFB, CBC и CFB первые 8 байт регистра участвуют в шаге,
+    # затем регистр сдвигается. В опытах с ошибками его длина равна одному блоку.
+    register = iv
+    reverse_keys = keys[::-1]
+    result = bytearray()
+    for start in range(0, len(data), 8):
+        part = data[start:start+8]
+        # 5.1. Простая замена: C_i = E(A_i), A_i = D(C_i). Соседние блоки независимы.
+        if mode == "ECB":
+            out = block(part, reverse_keys if decrypt else keys)
+        # 5.2. Гаммирование: первый вход E — IV и четыре нулевых байта.
+        # Затем счётчик возрастает на 1. Гамма зависит от ключа, IV и позиции.
+        # Обе операции используют E: повторный XOR с той же гаммой восстанавливает A_i.
+        elif mode == "CTR":
+            counter = iv + (start // 8).to_bytes(4, "big")
+            out = xor(part, block(counter, keys))
+        # 5.4. Для одноблочного регистра положим C_0 = IV. Тогда
+        # C_i = E(A_i XOR C_(i−1)), а A_i = D(C_i) XOR C_(i−1).
+        # Оба направления записывают в конец регистра именно шифроблок.
+        elif mode == "CBC":
+            if decrypt:
+                out = xor(block(part, reverse_keys), register[:8])
+                register = register[8:] + part
+            else:
+                out = block(xor(part, register[:8]), keys)
+                register = register[8:] + out
+        else:
+            # 5.3 и 5.5. Оба режима получают гамму шифрованием начала регистра.
+            # В OFB в регистр возвращается выход E (гамма), в CFB — шифроблок.
+            # Для CFB при зашифровании шифроблок лежит в out, при расшифровании — в part.
+            gamma = block(register[:8], keys)
+            out = xor(part, gamma)
+            if mode == "OFB":
+                feedback = gamma
+            elif decrypt:
+                feedback = part
+            else:
+                feedback = out
+            register = register[8:] + feedback
+        result.extend(out)
+    return bytes(result)
+
+
+===== lab/properties.py =====
+"""Наглядные опыты со свойствами режимов из конспекта. Регистр m=n."""
+from secrets import token_bytes
+from stand import MODES, make_oracles
+
+
+def show(label, actual, expected):
+    print(label)
+    for i in range(0, min(len(actual), len(expected)), 8):
+        fragment = actual[i:i+8]
+        reference = expected[i:i+len(fragment)]
+        different = sum(bin(a ^ b).count("1") for a, b in zip(fragment, reference))
+        print(f"  Блок {i // 8 + 1}: {fragment.hex()}  отличий в битах: {different}")
+
+
+if __name__ == "__main__":
+    plain = b"ABCDEFGH" * 6
+    seed = token_bytes(8)
+    for mode in MODES:
+        enc, dec = make_oracles(mode)
+        cipher = enc(plain, seed)
+        print("\n", mode, "Шифроблоки:", cipher.hex(" ", 8))
+        # Опыт с ошибкой. Обозначим маску инверсии через e_j (единица в позиции j).
+        # CTR и OFB: A′_i = (C_i XOR e_j) XOR гамма_i = A_i XOR e_j.
+        # Длина текста сохранилась, поэтому все последующие гаммы на своих местах.
+        # CBC: изменение C_i меняет вход D и нарушает A_i; в формуле для A_(i+1)
+        # тот же C_i стоит под XOR, так что там меняется ровно бит j. Дальше ошибки нет.
+        # CFB при m=n: в A_i меняется ровно бит j, а при вычислении A_(i+1) вместо
+        # E(C_i) используется E(C′_i). Этот блок меняется, точное число битов заранее
+        # неизвестно. Начиная с A_(i+2) в регистре опять правильный шифроблок.
+        # В ECB изменение C_i нарушает только A_i. Обратное также верно: изменив
+        # только A_i перед шифрованием, получаем изменение только C_i.
+        damaged = bytes([cipher[0] ^ 1]) + cipher[1:]
+        show("Инверсия одного бита C1", dec(damaged, seed), plain)
+        if mode == "CBC":
+            # Почему IV отличается от предыдущего шифроблока? Для первого блока
+            # A_1 = D(C_1) XOR IV. Инвертировав бит IV, изменяем ровно этот бит A_1.
+            # Предыдущего открытого блока здесь нет. Во второй формуле уже стоит
+            # исходный C_1, поэтому A_2 и следующие блоки восстанавливаются точно.
+            new_iv = bytes([seed[0] ^ 1]) + seed[1:]
+            show("Инверсия одного бита IV", dec(cipher, new_iv), plain)
+        if mode == "ECB":
+            # ECB сохраняет статистику повторений целых блоков: A_i = A_j ⇔ C_i = C_j.
+            # Прямое следствие даёт детерминированность E, обратное — применение D к
+            # равным шифроблокам. Например, три вхождения ABCDEFGH дадут три вхождения
+            # одного шифроблока. Перестановка блоков переносится в шифртекст в том же
+            # порядке. Для наглядности сначала делаем первый блок отличным от второго.
+            other = b"abcdefgh" + plain[8:]
+            other_c = enc(other, seed)
+            show("Изменён первый открытый блок", other_c, cipher)
+            show("Переставлены два разных шифроблока",
+                 dec(other_c[8:16] + other_c[:8] + other_c[16:], seed),
+                 other[8:16] + other[:8] + other[16:])
+        # Вставка и пропуск. Сравниваем сохранившиеся байты с соответствующими
+        # байтами исходного текста с учётом сдвига. Иначе за ошибку можно принять
+        # сам перенос правильного блока на соседнюю позицию.
+        # 1 байт = 8 бит: t не кратно n=64. В ECB все последующие группы нарезаны
+        # по новым границам. CBC и полно­блочный CFB также теряют выравнивание.
+        # Это нарушение границ, а не утверждение, что каждый бит станет другим.
+        # 8 байт = один блок. В ECB следующий сохранившийся блок читается сразу.
+        # В CBC и CFB при m=n первый сохранившийся блок после места изменения
+        # получает неверного предшественника. Прочитав этот блок, приёмник снова
+        # имеет верный C_i в регистре; следующий за ним блок расшифруется верно.
+        # OFB не самосинхронизируется: вставка и пропуск сдвигают гамму относительно
+        # данных, а принятые шифроблоки вообще не участвуют в обновлении регистра.
+        # В CTR позиция счётчика после правки тоже расходится с исходной позицией.
+        # CFB и распараллеливание: при m=n для вычисления C_i нужно сначала получить
+        # C_(i−1), поэтому зашифрование одной цепочки последовательно. При расшифровании
+        # A_i = C_i XOR E(C_(i−1)): оба шифроблока уже получены, и разные A_i можно
+        # рассчитывать независимо. Для первого блока роль C_0 играет IV.
+        for size in (1, 8):
+            for insert in (False, True):
+                if insert:
+                    altered = cipher[:8] + bytes(size) + cipher[8:]
+                    shift = size
+                    label = "Вставка"
+                else:
+                    altered = cipher[:8] + cipher[8+size:]
+                    shift = -size
+                    label = "Пропуск"
+                if mode in ("ECB", "CBC"):
+                    # Считываем только полные блоки после нарушения границы.
+                    altered = altered[:len(altered) // 8 * 8]
+                decoded = dec(altered, seed)
+                # Сопоставляем исходные байты после места редактирования.
+                reference_start = 8 if insert else 8 + size
+                show(f"{label} {size} байт после C1. Суффикс после правки:",
+                     decoded[reference_start + shift:], plain[reference_start:])
+
+
+===== lab/stand.py =====
+"""Демонстрация с выбранными сообщениями и управляемой синхропосылкой."""
+from secrets import token_bytes, SystemRandom
+from magma import transform
+
+MODES = ["ECB", "CTR", "OFB", "CBC", "CFB"]
+
+
+# Задача 3. Оракул — функция с закрытым ключом: участник выбирает вход и видит
+# результат. В опыте ключ и режим общие у обеих функций. Каждый вызов начинает
+# новое сообщение. Рисунок в тетради соответствует последовательности
+# A → encrypt → C → изменение C → decrypt → A′. Сравниваем A и A′.
+def make_oracles(mode):
+    key = token_bytes(32)
+
+    def process(data, seed, decrypt):
+        # Единый 8-байтовый параметр интерфейса скрывает длину IV.
+        iv = seed
+        if mode == "CTR":
+            iv = seed[:4]
+        if mode == "ECB":
+            iv = b""
+        return transform(data, mode, key, iv, decrypt)
+
+    def encrypt(data, seed):
+        return process(data, seed, False)
+
+    def decrypt(data, seed):
+        return process(data, seed, True)
+
+    return encrypt, decrypt
+
+
+def identify(encrypt, decrypt):
+    seed = token_bytes(8)
+    message = bytes(32)
+    cipher = encrypt(message, seed)
+    # Вопрос «Как отличить CTR от ECB?». Возьмём одинаковые полные блоки A.
+    # В ECB каждый даёт E(A). В CTR гаммы для разных счётчиков различны,
+    # поскольку E — перестановка. XOR с одним и тем же A сохраняет их различие.
+    # Для пары ECB/CTR достаточно двух таких блоков в одном сообщении. Для всех
+    # пяти режимов этот шаг — признак: в режиме с обратной связью возможны
+    # особые совпадения, например неподвижная точка преобразования регистра.
+    if cipher[:8] == cipher[8:16] == cipher[16:24] == cipher[24:]:
+        return "ECB", "четыре одинаковых открытых блока дали одинаковые шифроблоки"
+
+    damaged = bytearray(cipher)
+    damaged[0] ^= 1
+    recovered = decrypt(bytes(damaged), seed)
+    one_bit = bytes([1]) + bytes(7)
+    if recovered[8:16] == one_bit and recovered[:8] != bytes(8):
+        # У CBC строго известна разность во втором блоке. У CFB — в первом.
+        if recovered[:8] != one_bit:
+            return "CBC", "во втором блоке изменился ровно заданный бит"
+        # Редкое совпадение: повторим с другой позицией, сравнив два шифрования.
+        probe = bytearray(message)
+        probe[0] = 2
+        if encrypt(bytes(probe), seed)[0:8] != bytes([cipher[0] ^ 2]) + cipher[1:8]:
+            return "CBC", "изменение открытого бита изменило первый блок нелинейно"
+    if recovered[8:16] != bytes(8):
+        return "CFB", "заданный бит изменился в первом блоке, затронут также второй"
+
+    # На нулевом сообщении первый блок шифртекста равен первой гамме.
+    # В OFB с m=n подача этой гаммы как нового IV воспроизводит вторую гамму.
+    # Почему это различает OFB и CTR в данной модели? У OFB при m=n вторая
+    # гамма равна E(первой гаммы). В CTR старый второй вход E оканчивается
+    # 32-битным числом 1, а новый первый — числом 0. Эти входы различны при
+    # любом префиксе, поэтому различны и выходы E. Для этого шага нужен запрос с
+    # выбранным IV. По инверсии одного бита шифртекста CTR и OFB ведут себя одинаково.
+    probe = encrypt(bytes(8), cipher[:8])
+    if probe == cipher[8:16]:
+        return "OFB", "первая гамма как новый IV воспроизвела вторую гамму"
+    return "CTR", "одиночная ошибка локальна, проверка рекурсии OFB не выполнена"
+
+
+if __name__ == "__main__":
+    modes = MODES.copy()
+    SystemRandom().shuffle(modes)
+    for mode in modes:
+        encrypt, decrypt = make_oracles(mode)
+        guess, reason = identify(encrypt, decrypt)
+        print(f"Вывод: {guess}. Признак: {reason}. Скрытый режим: {mode}.")
+        if guess != mode:
+            raise SystemExit("Наблюдения дали ошибочную классификацию.")
+
+
+===== lab/различение_CBC/crypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("CBC", decrypt=False)
+
+
+===== lab/различение_CBC/decrypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("CBC", decrypt=True)
+
+
+===== lab/различение_CBC/input.txt =====
+92def06b3c130a59 db54c704f8189d20 4a98fb2e67a8024c 8912409b17b57e41
+
+
+===== lab/различение_CFB/crypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("CFB", decrypt=False)
+
+
+===== lab/различение_CFB/decrypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("CFB", decrypt=True)
+
+
+===== lab/различение_CFB/input.txt =====
+92def06b3c130a59 db54c704f8189d20 4a98fb2e67a8024c 8912409b17b57e41
+
+
+===== lab/различение_CTR/crypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("CTR", decrypt=False)
+
+
+===== lab/различение_CTR/decrypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("CTR", decrypt=True)
+
+
+===== lab/различение_CTR/input.txt =====
+92def06b3c130a59 db54c704f8189d20 4a98fb2e67a8024c 8912409b17b57e41
+
+
+===== lab/различение_ECB/crypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("ECB", decrypt=False)
+
+
+===== lab/различение_ECB/decrypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("ECB", decrypt=True)
+
+
+===== lab/различение_ECB/input.txt =====
+92def06b3c130a59 db54c704f8189d20 4a98fb2e67a8024c 8912409b17b57e41
+
+
+===== lab/различение_OFB/crypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("OFB", decrypt=False)
+
+
+===== lab/различение_OFB/decrypt.py =====
+from pathlib import Path
+import sys
+
+# Общий модуль находится на один каталог выше.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from file_io import run
+
+if __name__ == "__main__":
+    run("OFB", decrypt=True)
+
+
+===== lab/различение_OFB/input.txt =====
+92def06b3c130a59 db54c704f8189d20 4a98fb2e67a8024c 8912409b17b57e41
+
+
